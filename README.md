@@ -357,6 +357,14 @@ uint8_t maxRTSPClients
 ```
   - Description: Maximum number of RTSP clients.
 
+## ESP32-S3 Low-Latency & ABR Features (Fork Enhancements)
+
+- **RFC 2435 JPEG Parser & Dynamic DQT (`Q=255`)**: Parses JPEG `DQT`, `SOF0` (4:2:0 / 4:2:2), `DRI`, `SOS`, and strips trailing `EOI` padding once per frame. Emits `Q=255` with fresh 128-byte quantization tables on slice 0 of every frame so dynamic ABR quality changes never cause decoder artifacts.
+- **Early `camera_fb_t` / GDMA Release**: Pre-packs all RTP/JPEG slices into a contiguous internal-DRAM buffer (`48 KB` default via `RTSP_TX_BUFFER_SIZE` or `setTxBufferSize()`). Use `packFrame()` + `sendPackedFrame()`, or pass an `onBufferConsumed` callback to `sendRTSPFrame()` to return `fb` to the GDMA ring before network I/O begins.
+- **Per-Packet Congestion Feedback & Atomic Frame Abort**: Retries UDP `EAGAIN`/`ENOMEM` (`setUdpRetryPolicy()`, default 2 fast `350 µs` backoffs + 3 `vTaskDelay(1)` yields), aborts remaining slices on unrecoverable TX error, and reports `backoffCount`, `congested`, `dropped`, `txDurationUs`, and `frameBytes` via `FrameStats` (`outStats`, `getLastFrameStats()`, or `setFrameStatsCallback()`).
+- **WMM Video QoS (`IP_TOS`), Burst Pacing & UDP-Only Enforcement**: Sets `IP_TOS = 0xA0` (`setUdpTos()`) on UDP RTP sockets, paces bursts every 4 packets with `150 µs` delay (`setUdpPacing()`), and rejects TCP/interleaved or multicast clients with `461 Unsupported Transport` when `setUdpOnly(true)` or `#define RTSP_UDP_ONLY` is active.
+- **Cooperative `deinit()` for OTA**: Cleanly stops `rtspTask` and `rtpVideoTask`, closes client/RTP sockets, frees TX buffers, and supports `GET_PARAMETER` keepalives and stale playing-client preemption (`setReplacePlayingClient(true)`).
+
 ## Support This Project
 
 If this library has been useful to you, please consider donating or sponsoring to support its development and maintenance. Your contributions help ensure that this project continues to improve and stay up-to-date, and also support future projects.

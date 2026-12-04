@@ -4,22 +4,54 @@
 #include <WiFi.h>
 #include "lwip/sockets.h"
 #include <esp_log.h>
+#include <esp_timer.h>
+#include <esp_heap_caps.h>
+#include <esp_rom_sys.h>
 #include <map>
 
-#define MAX_RTSP_BUFFER (512 * 1024)
-#define RTP_STACK_SIZE (1024 * 8)
-#define RTP_PRI 10
-#define RTSP_STACK_SIZE (1024 * 8)
-#define RTSP_PRI 10
-#define MAX_CLIENTS 10 // max rtsp clients
+#include "rfc2435.h"
 
-#define RTSP_BUFFER_SIZE 8092
-
-// Optionally include RTSPConfig.h if available
+// Include user RTSPConfig.h BEFORE macro defaults so overrides take effect cleanly.
 #ifdef __has_include
   #if __has_include("RTSPConfig.h")
     #include "RTSPConfig.h"
   #endif
+#endif
+
+#ifndef RTSP_TX_BUFFER_SIZE
+  #define RTSP_TX_BUFFER_SIZE (48U * 1024U)
+#endif
+
+#ifndef RTSP_MAX_RTP_SIZE
+  #define RTSP_MAX_RTP_SIZE 1400U
+#endif
+
+#ifndef MAX_RTSP_BUFFER
+  #define MAX_RTSP_BUFFER (512U * 1024U)
+#endif
+
+#ifndef RTP_STACK_SIZE
+  #define RTP_STACK_SIZE (1024 * 8)
+#endif
+
+#ifndef RTP_PRI
+  #define RTP_PRI 10
+#endif
+
+#ifndef RTSP_STACK_SIZE
+  #define RTSP_STACK_SIZE (1024 * 8)
+#endif
+
+#ifndef RTSP_PRI
+  #define RTSP_PRI 10
+#endif
+
+#ifndef MAX_CLIENTS
+  #define MAX_CLIENTS 10
+#endif
+
+#ifndef RTSP_BUFFER_SIZE
+  #define RTSP_BUFFER_SIZE 4096
 #endif
 
 #ifdef RTSP_LOGGING_ENABLED
@@ -46,9 +78,12 @@ struct RTSP_Session {
   bool isMulticast;
   bool isPlaying;
   bool isTCP;
-  bool isHttp;  // Add flag for HTTP tunneling
-  int httpSock;  // Add HTTP socket storage
-  char sessionCookie[MAX_COOKIE_LENGTH];  // Add storage for session cookie
+  bool isHttp;
+  int httpSock;
+  char sessionCookie[MAX_COOKIE_LENGTH];
+  uint32_t peerIp;
+  uint32_t lastActivityMs;
+  bool pendingClose;
 };
 
 class RTSPServer {
@@ -64,30 +99,115 @@ public:
     NONE,
   };
 
-  RTSPServer();  // Defined in ESP32-RTSPServer.cpp
-  ~RTSPServer();  // Destructor, defined in ESP32-RTSPServer.cpp
+  /// Bitmask controlling allowed client transport modes in RTSP SETUP.
+  enum AllowedTransport : uint8_t {
+    ALLOW_UDP_UNICAST   = 0x01,
+    ALLOW_UDP_MULTICAST = 0x02,
+    ALLOW_TCP           = 0x04,
+    ALLOW_UDP_ONLY      = ALLOW_UDP_UNICAST | ALLOW_UDP_MULTICAST,
+    ALLOW_ALL           = ALLOW_UDP_UNICAST | ALLOW_UDP_MULTICAST | ALLOW_TCP
+  };
 
-  bool init(TransportType transport = NONE, uint16_t rtspPort = 0, uint32_t sampleRate = 0, uint16_t port1 = 0, uint16_t port2 = 0, uint16_t port3 = 0, IPAddress rtpIp = IPAddress(), uint8_t rtpTTL = 255);  // Defined in ESP32-RTSPServer.cpp
-  
-  void deinit();  // Defined in ESP32-RTSPServer.cpp
+  /// Diagnostic error code from the most recent packFrame() / sendRTSPFrame().
+  enum class PackError : uint8_t {
+    NONE = 0,
+    INVALID_JPEG,
+    BUFFER_OVERFLOW,
+    BUSY,
+    NO_BUFFER
+  };
 
-  bool reinit();  // Defined in ESP32-RTSPServer.cpp
+  /// Per-frame transmission telemetry for ABR / congestion feedback.
+  struct FrameStats {
+    bool     sent         = false;
+    bool     dropped      = false;
+    bool     congested    = false;
+    uint16_t backoffCount = 0;
+    uint16_t packetsSent  = 0;
+    uint16_t packetsTotal = 0;
+    int64_t  txDurationUs = 0;
+    uint32_t frameBytes   = 0;
+  };
 
-  void sendRTSPFrame(const uint8_t* data, size_t len, int quality, int width, int height);  // Defined in rtp.cpp
+  typedef void (*FrameReleaseCallback)(void* ctx);
+  typedef void (*FrameStatsCallback)(const FrameStats& stats, void* userCtx);
 
-  void sendRTSPAudio(int16_t* data, size_t len);  // Defined in rtp.cpp
+  RTSPServer();
+  ~RTSPServer();
 
-  void sendRTSPSubtitles(char* data, size_t len);  // Defined in rtp.cpp
+  bool init(TransportType transport = NONE, uint16_t rtspPort = 0, uint32_t sampleRate = 0, uint16_t port1 = 0, uint16_t port2 = 0, uint16_t port3 = 0, IPAddress rtpIp = IPAddress(), uint8_t rtpTTL = 255);
 
-  void startSubtitlesTimer(esp_timer_cb_t userCallback);  // Defined in utils.cpp
+  void deinit();
 
-  bool readyToSendFrame() const;  // Defined in utils.cpp
+  bool reinit();
 
-  bool readyToSendAudio() const;  // Defined in utils.cpp
+  /// Parse JPEG + pack all RFC 2435 Q=255 slices into DRAM txBuf before network I/O.
+  bool packFrame(const uint8_t* data, size_t len);
 
-  bool readyToSendSubtitles() const;  // Defined in utils.cpp
+  /// Transmit the pre-packed DRAM slices from packFrame().
+  bool sendPackedFrame(FrameStats* outStats = nullptr);
 
-  bool setCredentials(const char* username, const char* password); // Add method to set credentials
+  /// Pack and send a JPEG frame (compatible with upstream signature, plus optional
+  /// stats and early buffer release callback invoked right after packing).
+  bool sendRTSPFrame(const uint8_t*       data,
+                     size_t               len,
+                     int                  quality,
+                     int                  width,
+                     int                  height,
+                     FrameStats*          outStats         = nullptr,
+                     FrameReleaseCallback onBufferConsumed = nullptr,
+                     void*                releaseCtx       = nullptr);
+
+  /// Convenience overload omitting unused quality/width/height (parsed from JPEG).
+  bool sendRTSPFrame(const uint8_t*       data,
+                     size_t               len,
+                     FrameStats*          outStats         = nullptr,
+                     FrameReleaseCallback onBufferConsumed = nullptr,
+                     void*                releaseCtx       = nullptr);
+
+  void sendRTSPAudio(int16_t* data, size_t len);
+
+  void sendRTSPSubtitles(char* data, size_t len);
+
+  void startSubtitlesTimer(esp_timer_cb_t userCallback);
+
+  bool readyToSendFrame() const;
+
+  bool readyToSendAudio() const;
+
+  bool readyToSendSubtitles() const;
+
+  bool setCredentials(const char* username, const char* password);
+
+  // --- Low-latency & congestion-control configuration ---
+  FrameStats getLastFrameStats() const;
+  PackError getLastPackError() const;
+  void setFrameStatsCallback(FrameStatsCallback cb, void* userCtx = nullptr);
+
+  /// Enforce UDP-only transport (reject TCP/interleaved with RTSP 461).
+  void setUdpOnly(bool udpOnly, bool allowMulticast = false);
+  void setAllowedTransport(uint8_t mask);
+
+  /// Set IP_TOS on UDP RTP sockets (default 0xA0 = DSCP CS5 / WMM AC_VI; -1 disables).
+  void setUdpTos(int tos);
+
+  /// Pace UDP bursts by delaying @p burstDelayUs after every @p burstPackets packets (0 disables).
+  void setUdpPacing(uint8_t burstPackets, uint32_t burstDelayUs);
+
+  /// Configure UDP ENOMEM/EAGAIN retry backoff and atomic frame abort on TX failure.
+  void setUdpRetryPolicy(uint8_t maxRetries, uint8_t fastRetries, uint32_t fastRetryDelayUs, bool abortFrameOnError);
+
+  /// Configure the contiguous TX slice buffer (default 48 KB in internal DRAM).
+  void setTxBufferSize(size_t bytes, bool preferInternalDram = true, bool dropOversizedFrames = false);
+
+  /// When enabled, a newly PLAYing unicast client replaces any stale playing client.
+  void setReplacePlayingClient(bool enable);
+
+  /// Close non-playing idle TCP clients after @p timeoutMs (0 disables; default 30000 ms).
+  void setIdleClientTimeoutMs(uint32_t timeoutMs);
+
+  bool hasPlayingClient() const;
+  void disconnectAllClients();
 
   uint32_t rtpFps;
   TransportType transport;
@@ -101,21 +221,29 @@ public:
   uint8_t maxRTSPClients;
 
 private:
+  struct ActiveTarget {
+    int      sock;
+    uint32_t peerIp;
+    uint16_t port;
+    bool     isTCP;
+    bool     isMulticast;
+  };
+
   int rtspSocket;
-  int videoUnicastSocket; 
-  int audioUnicastSocket; 
-  int subtitlesUnicastSocket; 
-  int videoMulticastSocket; 
-  int audioMulticastSocket; 
+  int videoUnicastSocket;
+  int audioUnicastSocket;
+  int subtitlesUnicastSocket;
+  int videoMulticastSocket;
+  int audioMulticastSocket;
   int subtitlesMulticastSocket;
-  uint8_t activeRTSPClients; 
+  uint8_t activeRTSPClients;
   uint8_t maxClients;
   TaskHandle_t rtpVideoTaskHandle;
   TaskHandle_t rtspTaskHandle;
   std::map<uint32_t, RTSP_Session> sessions;
   byte* rtspStreamBuffer;
   size_t rtspStreamBufferSize;
-  bool rtpFrameSent;
+  volatile bool rtpFrameSent;
   bool rtpAudioSent;
   bool rtpSubtitlesSent;
   uint8_t vQuality;
@@ -139,89 +267,134 @@ private:
   bool isAudio;
   bool isSubtitles;
   bool isPlaying;
-  bool firstClientConnected; 
-  bool firstClientIsMulticast; 
+  bool firstClientConnected;
+  bool firstClientIsMulticast;
   bool firstClientIsTCP;
-  bool authEnabled; // Flag to indicate if authentication is enabled
-  char base64Credentials[128]; // Store base64 encoded credentials
+  bool authEnabled;
+  char base64Credentials[128];
   esp_timer_handle_t sendSubtitlesTimer;
-  SemaphoreHandle_t isPlayingMutex;  // Mutex for protecting access
-  SemaphoreHandle_t sendTcpMutex;  // Mutex for protecting TCP send access
-  SemaphoreHandle_t maxClientsMutex; // FreeRTOS mutex for maxClients
+  SemaphoreHandle_t isPlayingMutex;
+  SemaphoreHandle_t sendTcpMutex;
+  SemaphoreHandle_t maxClientsMutex;
+  SemaphoreHandle_t sessionsMutex;
+  SemaphoreHandle_t statsMutex;
 
-  void closeSockets();  // Defined in ESP32-RTSPServer.cpp
-  
-  void sendTcpPacket(const uint8_t* packet, size_t packetSize, int sock);  // Defined in network.cpp
+  // Low-latency TX & congestion control state
+  uint8_t* txBuf;
+  size_t txBufCapacity;
+  size_t txBufRequestedSize;
+  bool txPreferInternalDram;
+  bool dropOversizedFrames;
+  rtsp_rfc2435::RtpSlice* slices;
+  size_t maxSlices;
+  size_t packedSliceCount;
+  uint32_t packedFrameBytes;
+  uint8_t allowedTransportMask;
+  int udpTos;
+  uint8_t udpBurstPackets;
+  uint32_t udpBurstDelayUs;
+  uint8_t udpMaxRetries;
+  uint8_t udpFastRetries;
+  uint32_t udpFastRetryDelayUs;
+  bool abortFrameOnUdpError;
+  bool replacePlayingClient;
+  uint32_t idleClientTimeoutMs;
+  int64_t streamStartUs;
+  uint32_t multicastAddr;
+  FrameStats lastFrameStats;
+  PackError lastPackError;
+  FrameStatsCallback frameStatsCb;
+  void* frameStatsCtx;
+  volatile bool stopRequested;
+  volatile bool rtspTaskRunning;
+  volatile bool rtpVideoTaskRunning;
+  volatile bool disconnectAllRequested;
 
-  void checkAndSetupUDP(int& rtpSocket, bool isMulticast, uint16_t rtpPort, IPAddress rtpIp = IPAddress());  // Defined in network.cpp
+  bool allocateTxBuffer();
+  void freeTxBuffer();
+  size_t snapshotPlayingTargets(ActiveTarget* out, size_t maxOut, int mediaType);
+  uint32_t currentRtpTimestamp();
+  void updateFpsCounter();
+  void recordFrameStats(const FrameStats& stats);
+  bool sendUdpPacketWithRetry(int rtpSocket, const uint8_t* pkt, size_t len, const struct sockaddr_in& dst, FrameStats& stats);
+  void transmitPackedSlices(FrameStats& stats);
+  bool streamOversizedJpeg(const uint8_t* data, size_t len, FrameStats& stats);
 
-  void sendRtpSubtitles(const char* data, size_t len, int sock, uint16_t sendRtpPort, bool useTCP, bool isMulticast);  // Defined in rtp.cpp
+  void closeSockets();
 
-  void sendRtpAudio(const int16_t* data, size_t len, int sock, uint16_t sendRtpPort, bool useTCP, bool isMulticast);  // Defined in rtp.cpp
+  void sendTcpPacket(const uint8_t* packet, size_t packetSize, int sock);
 
-  void sendRtpFrame(const uint8_t* data, size_t len, uint8_t quality, uint16_t width, uint16_t height, int sock, uint16_t sendRtpPort, bool useTCP, bool isMulticast);  // Defined in rtp.cpp
+  bool sendAllText(int sock, const char* buf, size_t len);
 
-  static void rtpVideoTaskWrapper(void* pvParameters);  // Defined in rtp.cpp
+  void configureClientSocket(int sock);
 
-  void rtpVideoTask();  // Defined in rtp.cpp
+  void checkAndSetupUDP(int& rtpSocket, bool isMulticast, uint16_t rtpPort, IPAddress rtpIp = IPAddress());
 
-  void setMaxClients(uint8_t newMaxClients);  // Defined in utils.cpp
+  void sendRtpSubtitles(const char* data, size_t len, const ActiveTarget& target);
 
-  uint8_t getMaxClients();  // Defined in utils.cpp
+  void sendRtpAudio(const int16_t* data, size_t len, const ActiveTarget& target);
 
-  uint8_t getActiveClients();  // Defined in utils.cpp
-  
-  void incrementActiveRTSPClients();  // Defined in utils.cpp
+  static void rtpVideoTaskWrapper(void* pvParameters);
 
-  void decrementActiveRTSPClients();  // Defined in utils.cpp
+  void rtpVideoTask();
 
-  uint8_t getActiveRTSPClients();  // Defined in utils.cpp
+  void setMaxClients(uint8_t newMaxClients);
 
-  void updateIsPlayingStatus();  // Defined in utils.cpp
-  
-  void setIsPlaying(bool playing);  // Defined in utils.cpp
-  
-  bool getIsPlaying() const;  // Defined in utils.cpp
+  uint8_t getMaxClients();
 
-  int captureCSeq(char* request);  // Defined in utils.cpp
+  void incrementActiveRTSPClients();
 
-  uint32_t generateSessionID();  // Defined in utils.cpp
+  void decrementActiveRTSPClients();
 
-  uint32_t extractSessionID(char* request);  // Defined in utils.cpp
+  uint8_t getActiveRTSPClients();
 
-  const char* dateHeader();  // Defined in utils.cpp
+  void updateIsPlayingStatus();
 
-  void handleOptions(char* request, RTSP_Session& session);  // Defined in rtsp_requests.cpp
+  void setIsPlaying(bool playing);
 
-  void handleDescribe(const RTSP_Session& session);  // Defined in rtsp_requests.cpp
+  bool getIsPlaying() const;
 
-  void handleSetup(char* request, RTSP_Session& session);  // Defined in rtsp_requests.cpp
+  int captureCSeq(const char* request);
 
-  void handlePlay(RTSP_Session& session);  // Defined in rtsp_requests.cpp
+  uint32_t generateSessionID();
 
-  void handlePause(RTSP_Session& session);  // Defined in rtsp_requests.cpp
+  uint32_t extractSessionID(const char* request);
 
-  void handleTeardown(RTSP_Session& session);  // Defined in rtsp_requests.cpp
+  const char* dateHeader();
 
-  bool handleRTSPRequest(RTSP_Session& session);  // Defined in rtsp_requests.cpp
+  void handleOptions(char* request, RTSP_Session& session);
 
-  bool setNonBlocking(int sockfd);  // Defined in network.cpp
+  void handleDescribe(const RTSP_Session& session);
 
-  bool prepRTSP();  // Defined in ESP32-RTSPServer.cpp
+  void handleSetup(char* request, RTSP_Session& session);
 
-  static void rtspTaskWrapper(void* pvParameters);  // Defined in ESP32-RTSPServer.cpp
+  void handlePlay(RTSP_Session& session);
 
-  void rtspTask();  // Defined in ESP32-RTSPServer.cpp
+  void handlePause(RTSP_Session& session);
 
-  static const char* LOG_TAG;  // Define a log tag for the class
+  void handleTeardown(RTSP_Session& session);
 
-  void sendUnauthorizedResponse(RTSP_Session& session); // Add method to send 401 Unauthorized response
+  void handleGetParameter(RTSP_Session& session);
+
+  bool handleRTSPRequest(RTSP_Session& session);
+
+  bool setNonBlocking(int sockfd);
+
+  bool prepRTSP();
+
+  static void rtspTaskWrapper(void* pvParameters);
+
+  void rtspTask();
+
+  static const char* LOG_TAG;
+
+  void sendUnauthorizedResponse(RTSP_Session& session);
   void extractSessionCookie(const char* buffer, char* sessionCookie, size_t maxLen);
   bool isBase64Encoded(const char* buffer, size_t length);
-  void handleRTSPCommand(char* command, RTSP_Session& session);
+  bool handleRTSPCommand(char* command, RTSP_Session& session);
   bool decodeBase64(const char* input, size_t inputLen, char* output, size_t* outputLen);
-  void wrapInHTTP(char* buffer, size_t len, char* response, size_t maxLen);  // Add this line
-  RTSP_Session* findSessionByCookie(const char* cookie);  // Add this line
+  void wrapInHTTP(const char* buffer, size_t len, char* response, size_t maxLen);
+  RTSP_Session* findSessionByCookie(const char* cookie);
 };
 
 #endif // ESP32_RTSP_SERVER_H

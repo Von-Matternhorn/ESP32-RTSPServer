@@ -1,200 +1,229 @@
 #include "ESP32-RTSPServer.h"
+#include <errno.h>
 
-void RTSPServer::wrapInHTTP(char* buffer, size_t len, char* response, size_t maxLen) {
-    snprintf(response, maxLen,
-             "HTTP/1.1 200 OK\r\n"
-             "Content-Type: application/x-rtsp-tunnelled\r\n"
-             "Content-Length: %d\r\n"
-             "Pragma: no-cache\r\n"
-             "Cache-Control: no-cache\r\n"
-             "\r\n"
-             "%s",
-             len, buffer);
+void RTSPServer::wrapInHTTP(const char* buffer, size_t len, char* response, size_t maxLen) {
+  snprintf(response, maxLen,
+           "HTTP/1.1 200 OK\r\n"
+           "Content-Type: application/x-rtsp-tunnelled\r\n"
+           "Content-Length: %u\r\n"
+           "Pragma: no-cache\r\n"
+           "Cache-Control: no-cache\r\n"
+           "\r\n"
+           "%s",
+           static_cast<unsigned>(len), buffer);
 }
-
-/**
- * @brief Handles the OPTIONS RTSP request.
- * 
- * @param request The RTSP request.
- * @param session The RTSP session.
- */
 
 void RTSPServer::handleOptions(char* request, RTSP_Session& session) {
-  char* urlStart = strstr(request, "rtsp://");
-  if (urlStart) {
-    char* pathStart = strchr(urlStart + 7, '/');
-    char* pathEnd = strchr(pathStart, ' ');
-    if (pathStart && pathEnd) {
-      *pathEnd = 0; // Null-terminate the path
-      // Path can be processed here if needed
-    }
-  }
-  
+  (void)request;
   char response[512];
-  const char* publicMethods = "Public: OPTIONS, DESCRIBE, SETUP, PLAY, PAUSE, TEARDOWN\r\n\r\n";
-  
-  snprintf(response, sizeof(response), 
-           "RTSP/1.0 200 OK\r\n"
-           "CSeq: %d\r\n"
-           "%s\r\n"
-           "%s",
-           session.cseq, 
-           dateHeader(), 
-           publicMethods);
-  
+  const int n = snprintf(
+      response, sizeof(response),
+      "RTSP/1.0 200 OK\r\n"
+      "CSeq: %d\r\n"
+      "%s\r\n"
+      "Public: OPTIONS, DESCRIBE, SETUP, PLAY, PAUSE, TEARDOWN, GET_PARAMETER\r\n\r\n",
+      session.cseq,
+      dateHeader());
+  if (n <= 0 || static_cast<size_t>(n) >= sizeof(response)) {
+    return;
+  }
+
   if (session.isHttp) {
     char httpResponse[1024];
-    wrapInHTTP(response, strlen(response), httpResponse, sizeof(httpResponse));
-    write(session.httpSock, httpResponse, strlen(httpResponse));
+    wrapInHTTP(response, static_cast<size_t>(n), httpResponse, sizeof(httpResponse));
+    sendAllText(session.httpSock, httpResponse, strlen(httpResponse));
   } else {
-    write(session.sock, response, strlen(response));
+    sendAllText(session.sock, response, static_cast<size_t>(n));
   }
 }
 
-/**
- * @brief Handles the DESCRIBE RTSP request.
- * 
- * @param session The RTSP session.
- */
 void RTSPServer::handleDescribe(const RTSP_Session& session) {
+  const String ipStr = WiFi.localIP().toString();
   char sdpDescription[512];
-  int sdpLen = snprintf(sdpDescription, sizeof(sdpDescription),
-                        "v=0\r\n"
-                        "o=- %ld 1 IN IP4 %s\r\n"
-                        "s=\r\n"
-                        "c=IN IP4 0.0.0.0\r\n"
-                        "t=0 0\r\n"
-                        "a=control:*\r\n",
-                        session.sessionID, WiFi.localIP().toString().c_str());
+  int sdpLen = snprintf(
+      sdpDescription, sizeof(sdpDescription),
+      "v=0\r\n"
+      "o=- %lu 1 IN IP4 %s\r\n"
+      "s=ESP32-RTSPServer\r\n"
+      "c=IN IP4 0.0.0.0\r\n"
+      "t=0 0\r\n"
+      "a=control:*\r\n",
+      static_cast<unsigned long>(session.sessionID),
+      ipStr.c_str());
 
-  if (isVideo) {
-    sdpLen += snprintf(sdpDescription + sdpLen, sizeof(sdpDescription) - sdpLen,
-                       "m=video 0 RTP/AVP 26\r\n"
-                       "a=control:video\r\n");
+  if (isVideo && sdpLen > 0 && static_cast<size_t>(sdpLen) < sizeof(sdpDescription)) {
+    sdpLen += snprintf(
+        sdpDescription + sdpLen, sizeof(sdpDescription) - static_cast<size_t>(sdpLen),
+        "m=video 0 RTP/AVP 26\r\n"
+        "a=rtpmap:26 JPEG/90000\r\n"
+        "a=control:video\r\n");
   }
 
-  const char* mediaCondition = "sendrecv"; 
-  // if (haveMic && haveAmp) mediaCondition = "sendrecv"; 
-  // else if (haveMic) mediaCondition = "sendonly"; 
-  // else if (haveAmp) mediaCondition = "recvonly"; 
-  // else mediaCondition = "inactive"; 
-
-  if (isAudio) {
-    sdpLen += snprintf(sdpDescription + sdpLen, sizeof(sdpDescription) - sdpLen,
-                       "m=audio 0 RTP/AVP 97\r\n"
-                       "a=rtpmap:97 L16/%lu/1\r\n"
-                       "a=control:audio\r\n"
-                       "a=%s\r\n", sampleRate, mediaCondition);
+  if (isAudio && sdpLen > 0 && static_cast<size_t>(sdpLen) < sizeof(sdpDescription)) {
+    sdpLen += snprintf(
+        sdpDescription + sdpLen, sizeof(sdpDescription) - static_cast<size_t>(sdpLen),
+        "m=audio 0 RTP/AVP 97\r\n"
+        "a=rtpmap:97 L16/%lu/1\r\n"
+        "a=control:audio\r\n"
+        "a=sendrecv\r\n",
+        static_cast<unsigned long>(sampleRate));
   }
 
-  if (isSubtitles) {
-    sdpLen += snprintf(sdpDescription + sdpLen, sizeof(sdpDescription) - sdpLen,
-                       "m=text 0 RTP/AVP 98\r\n"
-                       "a=rtpmap:98 t140/1000\r\n"
-                       "a=control:subtitles\r\n");
+  if (isSubtitles && sdpLen > 0 && static_cast<size_t>(sdpLen) < sizeof(sdpDescription)) {
+    sdpLen += snprintf(
+        sdpDescription + sdpLen, sizeof(sdpDescription) - static_cast<size_t>(sdpLen),
+        "m=text 0 RTP/AVP 98\r\n"
+        "a=rtpmap:98 t140/1000\r\n"
+        "a=control:subtitles\r\n");
+  }
+
+  if (sdpLen <= 0 || static_cast<size_t>(sdpLen) >= sizeof(sdpDescription)) {
+    return;
   }
 
   char response[1024];
-  int responseLen = snprintf(response, sizeof(response),
-                             "RTSP/1.0 200 OK\r\nCSeq: %d\r\n%s\r\nContent-Base: rtsp://%s:554/\r\nContent-Type: application/sdp\r\nContent-Length: %d\r\n\r\n"
-                             "%s",
-                             session.cseq, dateHeader(), WiFi.localIP().toString().c_str(), sdpLen, sdpDescription);
-  
-  write(session.isHttp ? session.httpSock : session.sock, response, responseLen);
+  const int responseLen = snprintf(
+      response, sizeof(response),
+      "RTSP/1.0 200 OK\r\n"
+      "CSeq: %d\r\n"
+      "%s\r\n"
+      "Content-Base: rtsp://%s:%d/\r\n"
+      "Content-Type: application/sdp\r\n"
+      "Content-Length: %d\r\n\r\n"
+      "%s",
+      session.cseq,
+      dateHeader(),
+      ipStr.c_str(),
+      this->rtspPort,
+      sdpLen,
+      sdpDescription);
+
+  if (responseLen > 0 && static_cast<size_t>(responseLen) < sizeof(response)) {
+    sendAllText(session.isHttp ? session.httpSock : session.sock,
+                response, static_cast<size_t>(responseLen));
+  }
 }
 
-/**
- * @brief Handles the SETUP RTSP request.
- * 
- * @param request The RTSP request.
- * @param session The RTSP session.
- */
 void RTSPServer::handleSetup(char* request, RTSP_Session& session) {
-  session.isMulticast = strstr(request, "multicast") != NULL;
-  session.isTCP = strstr(request, "RTP/AVP/TCP") != NULL;
-
-#ifndef OVERRIDE_RTSP_SINGLE_CLIENT_MODE
-  // Track the first client's connection type
-  if (!firstClientConnected) {
-    firstClientConnected = true;
-    firstClientIsMulticast = session.isMulticast;
-    firstClientIsTCP = session.isTCP;
-
-    // Set max clients based on the first client's connection type, accounting for HTTP tunneling
-    if (session.isHttp) {
-        // Keep current max clients since it was already increased for HTTP tunneling
-        RTSP_LOGD(LOG_TAG, "Keeping current max clients for HTTP tunneling");
-    } else {
-        setMaxClients(firstClientIsMulticast ? this->maxRTSPClients : 1);
+  auto send461 = [&]() {
+    char rejectResp[256];
+    const int rLen = snprintf(
+        rejectResp, sizeof(rejectResp),
+        "RTSP/1.0 461 Unsupported Transport\r\n"
+        "CSeq: %d\r\n"
+        "%s\r\n\r\n",
+        session.cseq, dateHeader());
+    if (rLen > 0 && static_cast<size_t>(rLen) < sizeof(rejectResp)) {
+      sendAllText(session.isHttp ? session.httpSock : session.sock,
+                  rejectResp, static_cast<size_t>(rLen));
     }
-  } else {
-    // Determine if the connection should be rejected
-    bool rejectConnection = (firstClientIsMulticast && !session.isMulticast) ||
-                            (!firstClientIsMulticast && (session.isMulticast || session.isTCP != firstClientIsTCP));
+  };
 
-    if (rejectConnection) {
-      RTSP_LOGW(LOG_TAG, "Rejecting connection because it does not match the first client's connection type");
-      char response[512];
-      snprintf(response, sizeof(response),
-               "RTSP/1.0 461 Unsupported Transport\r\n"
-               "CSeq: %d\r\n"
-               "%s\r\n\r\n",
-               session.cseq, dateHeader());
-      if (write(session.sock, response, strlen(response)) < 0) {
-        RTSP_LOGE(LOG_TAG, "Failed to send rejection response to client.");
-      }
+  char transportHdr[256] = {};
+  if (!rtsp_rfc2435::extractHeaderLine(request, "Transport:", transportHdr, sizeof(transportHdr))) {
+    RTSP_LOGW(LOG_TAG, "SETUP missing Transport header");
+    send461();
+    return;
+  }
+
+  const bool reqTcp = (strcasestr(transportHdr, "/TCP") != NULL ||
+                       strcasestr(transportHdr, "interleaved=") != NULL);
+  const bool reqMulticast = (strcasestr(transportHdr, "multicast") != NULL &&
+                             strcasestr(transportHdr, "unicast") == NULL);
+  const bool reqUnicastUdp = (!reqTcp && !reqMulticast);
+
+  if ((reqTcp && !(this->allowedTransportMask & ALLOW_TCP)) ||
+      (reqMulticast && !(this->allowedTransportMask & ALLOW_UDP_MULTICAST)) ||
+      (reqUnicastUdp && !(this->allowedTransportMask & ALLOW_UDP_UNICAST))) {
+    RTSP_LOGW(LOG_TAG, "Rejecting disallowed transport: %s", transportHdr);
+    send461();
+    return;
+  }
+
+  uint16_t clientPort = 0;
+  uint16_t clientRtcpPort = 0;
+  uint8_t  rtpChannel = 0;
+
+  if (reqTcp) {
+    const char* interleaveStart = strcasestr(transportHdr, "interleaved=");
+    if (!interleaveStart) {
+      send461();
       return;
     }
+    unsigned int ch0 = 0;
+    if (sscanf(interleaveStart + 12, "%u", &ch0) != 1 || ch0 > 254U) {
+      send461();
+      return;
+    }
+    rtpChannel = static_cast<uint8_t>(ch0);
+  } else if (reqUnicastUdp) {
+    if (!rtsp_rfc2435::parseUdpClientPorts(transportHdr, clientPort, clientRtcpPort)) {
+      RTSP_LOGW(LOG_TAG, "Rejecting UDP SETUP without valid client_port: %s", transportHdr);
+      send461();
+      return;
+    }
+  }
+
+#ifndef OVERRIDE_RTSP_SINGLE_CLIENT_MODE
+  if (!this->replacePlayingClient) {
+    if (!firstClientConnected) {
+      firstClientConnected   = true;
+      firstClientIsMulticast = reqMulticast;
+      firstClientIsTCP       = reqTcp;
+
+      if (!session.isHttp) {
+        setMaxClients(firstClientIsMulticast ? this->maxRTSPClients : 1);
+      }
+    } else {
+      const bool rejectConnection =
+          (firstClientIsMulticast && !reqMulticast) ||
+          (!firstClientIsMulticast && (reqMulticast || reqTcp != firstClientIsTCP));
+      if (rejectConnection) {
+        RTSP_LOGW(LOG_TAG, "Rejecting connection: transport does not match first client");
+        send461();
+        return;
+      }
+    }
+  } else {
+    setMaxClients(this->maxRTSPClients);
   }
 #else
   setMaxClients(this->maxRTSPClients);
 #endif
 
-  bool setVideo = strstr(request, "video") != NULL;
-  bool setAudio = strstr(request, "audio") != NULL;
-  bool setSubtitles = strstr(request, "subtitles") != NULL;
-  uint16_t clientPort = 0;
-  uint16_t serverPort = 0;
-  uint8_t rtpChannel = 0;
+  session.isMulticast = reqMulticast;
+  session.isTCP       = reqTcp;
 
-  // Extract client port or RTP channel based on transport method
-  if (session.isTCP) {
-    char* interleaveStart = strstr(request, "interleaved=");
-    if (interleaveStart) {
-      interleaveStart += 12;
-      char* interleaveEnd = strchr(interleaveStart, '-');
-      if (interleaveStart && interleaveEnd) {
-        *interleaveEnd = 0;
-        rtpChannel = atoi(interleaveStart);
-        RTSP_LOGD(LOG_TAG, "Extracted RTP channel: %d", rtpChannel);
-      } else {
-        RTSP_LOGE(LOG_TAG, "Failed to find interleave end");
-      }
-    } else {
-      RTSP_LOGE(LOG_TAG, "Failed to find interleaved=");
-    }
-  } else if (!session.isMulticast) {
-    char* rtpPortStart = strstr(request, "client_port=");
-    if (rtpPortStart) {
-      rtpPortStart += 12;
-      char* rtpPortEnd = strchr(rtpPortStart, '-');
-      if (rtpPortStart && rtpPortEnd) {
-        *rtpPortEnd = 0;
-        clientPort = atoi(rtpPortStart);
-        RTSP_LOGD(LOG_TAG, "Extracted client port: %d", clientPort);
-      } else {
-        RTSP_LOGE(LOG_TAG, "Failed to find client port end");
-      }
-    } else {
-      RTSP_LOGE(LOG_TAG, "Failed to find client_port=");
+  // Match track from first request line (before headers) to avoid false matches in User-Agent.
+  char reqLine[256] = {};
+  const char* lineEnd = strstr(request, "\r\n");
+  size_t lineLen = lineEnd ? static_cast<size_t>(lineEnd - request) : strlen(request);
+  if (lineLen >= sizeof(reqLine)) {
+    lineLen = sizeof(reqLine) - 1U;
+  }
+  memcpy(reqLine, request, lineLen);
+  reqLine[lineLen] = '\0';
+
+  bool setVideo     = (strcasestr(reqLine, "video") != NULL || strcasestr(reqLine, "trackID=0") != NULL);
+  bool setAudio     = (strcasestr(reqLine, "audio") != NULL || strcasestr(reqLine, "trackID=1") != NULL);
+  bool setSubtitles = (strcasestr(reqLine, "subtitles") != NULL || strcasestr(reqLine, "trackID=2") != NULL);
+
+  if (!setVideo && !setAudio && !setSubtitles) {
+    if (this->isVideo && !this->isAudio && !this->isSubtitles) {
+      setVideo = true;
+    } else if (!this->isVideo && this->isAudio && !this->isSubtitles) {
+      setAudio = true;
+    } else if (!this->isVideo && !this->isAudio && this->isSubtitles) {
+      setSubtitles = true;
     }
   }
 
-  // Setup video, audio, or subtitles based on the request
+  uint16_t serverPort = 0;
+
   if (setVideo) {
     session.cVideoPort = clientPort;
-    serverPort = this->rtpVideoPort;
-    this->videoCh = rtpChannel;
+    serverPort         = this->rtpVideoPort;
+    this->videoCh      = rtpChannel;
     if (!session.isTCP) {
       if (session.isMulticast) {
         this->checkAndSetupUDP(this->videoMulticastSocket, true, serverPort, this->rtpIp);
@@ -203,11 +232,11 @@ void RTSPServer::handleSetup(char* request, RTSP_Session& session) {
       }
     }
   }
-  
+
   if (setAudio) {
     session.cAudioPort = clientPort;
-    serverPort = this->rtpAudioPort;
-    this->audioCh = rtpChannel;
+    serverPort         = this->rtpAudioPort;
+    this->audioCh      = rtpChannel;
     if (!session.isTCP) {
       if (session.isMulticast) {
         this->checkAndSetupUDP(this->audioMulticastSocket, true, serverPort, this->rtpIp);
@@ -216,10 +245,10 @@ void RTSPServer::handleSetup(char* request, RTSP_Session& session) {
       }
     }
   }
-  
+
   if (setSubtitles) {
     session.cSrtPort = clientPort;
-    serverPort = this->rtpSubtitlesPort;
+    serverPort       = this->rtpSubtitlesPort;
     this->subtitlesCh = rtpChannel;
     if (!session.isTCP) {
       if (session.isMulticast) {
@@ -230,264 +259,296 @@ void RTSPServer::handleSetup(char* request, RTSP_Session& session) {
     }
   }
 
-
-#ifdef RTSP_VIDEO_NONBLOCK
-  if (setVideo && this->rtpVideoTaskHandle == NULL) {
-    xTaskCreate(rtpVideoTaskWrapper, "rtpVideoTask", RTP_STACK_SIZE, this, RTP_PRI, &this->rtpVideoTaskHandle);
-  }
-  if (this->rtspStreamBuffer == NULL && psramFound()) {
-    this->rtspStreamBuffer = (uint8_t*)ps_malloc(MAX_RTSP_BUFFER);
-  }
-#endif
-
-  char* response = (char*)malloc(512);
-  if (response == NULL) {
-    RTSP_LOGE(LOG_TAG, "Failed to allocate memory");
-    return;
+  if (xSemaphoreTake(this->sessionsMutex, portMAX_DELAY) == pdTRUE) {
+    this->sessions[session.sessionID] = session;
+    xSemaphoreGive(this->sessionsMutex);
   }
 
-  // Formulate the response based on transport method
+  char response[512];
+  int respLen = 0;
   if (session.isTCP) {
-    snprintf(response, 512,
-             "RTSP/1.0 200 OK\r\n"
-             "CSeq: %d\r\n"
-             "%s\r\n"
-             "Transport: RTP/AVP/TCP;unicast;interleaved=%d-%d\r\n"
-             "Session: %lu\r\n\r\n",
-             session.cseq, dateHeader(), rtpChannel, rtpChannel + 1, session.sessionID);
+    respLen = snprintf(
+        response, sizeof(response),
+        "RTSP/1.0 200 OK\r\n"
+        "CSeq: %d\r\n"
+        "%s\r\n"
+        "Transport: RTP/AVP/TCP;unicast;interleaved=%u-%u\r\n"
+        "Session: %lu;timeout=60\r\n\r\n",
+        session.cseq, dateHeader(), rtpChannel, rtpChannel + 1U,
+        static_cast<unsigned long>(session.sessionID));
   } else if (session.isMulticast) {
-    snprintf(response, 512,
-             "RTSP/1.0 200 OK\r\nCSeq: %d\r\n%s\r\nTransport: RTP/AVP;multicast;destination=%s;port=%d-%d;ttl=%d\r\nSession: %lu\r\n\r\n",
-             session.cseq, dateHeader(), this->rtpIp.toString().c_str(), serverPort, serverPort + 1, this->rtpTTL, session.sessionID);
+    respLen = snprintf(
+        response, sizeof(response),
+        "RTSP/1.0 200 OK\r\n"
+        "CSeq: %d\r\n"
+        "%s\r\n"
+        "Transport: RTP/AVP;multicast;destination=%s;port=%u-%u;ttl=%u\r\n"
+        "Session: %lu;timeout=60\r\n\r\n",
+        session.cseq, dateHeader(),
+        this->rtpIp.toString().c_str(),
+        serverPort, serverPort + 1U, this->rtpTTL,
+        static_cast<unsigned long>(session.sessionID));
   } else {
-    snprintf(response, 512,
-             "RTSP/1.0 200 OK\r\nCSeq: %d\r\n%s\r\nTransport: RTP/AVP;unicast;destination=127.0.0.1;source=127.0.0.1;client_port=%d-%d;server_port=%d-%d\r\nSession: %lu\r\n\r\n",
-             session.cseq, dateHeader(), clientPort, clientPort + 1, serverPort, serverPort + 1, session.sessionID);
+    respLen = snprintf(
+        response, sizeof(response),
+        "RTSP/1.0 200 OK\r\n"
+        "CSeq: %d\r\n"
+        "%s\r\n"
+        "Transport: RTP/AVP;unicast;client_port=%u-%u;server_port=%u-%u\r\n"
+        "Session: %lu;timeout=60\r\n\r\n",
+        session.cseq, dateHeader(),
+        clientPort, clientRtcpPort,
+        serverPort, serverPort + 1U,
+        static_cast<unsigned long>(session.sessionID));
   }
 
-  write(session.isHttp ? session.httpSock : session.sock, response, strlen(response));
-  
-  free(response);
-  this->sessions[session.sessionID] = session;
+  if (respLen > 0 && static_cast<size_t>(respLen) < sizeof(response)) {
+    sendAllText(session.isHttp ? session.httpSock : session.sock,
+                response, static_cast<size_t>(respLen));
+  }
 }
 
-/**
- * @brief Handles the PLAY RTSP request.
- * 
- * @param session The RTSP session.
- */
 void RTSPServer::handlePlay(RTSP_Session& session) {
-  session.isPlaying = true;
-  this->sessions[session.sessionID] = session;
+  if (xSemaphoreTake(this->sessionsMutex, portMAX_DELAY) == pdTRUE) {
+    if (this->replacePlayingClient && !session.isMulticast) {
+      for (auto& pair : this->sessions) {
+        if (pair.first != session.sessionID && pair.second.isPlaying) {
+          pair.second.isPlaying    = false;
+          pair.second.pendingClose = true;
+        }
+      }
+    }
+    session.isPlaying = true;
+    this->sessions[session.sessionID] = session;
+    xSemaphoreGive(this->sessionsMutex);
+  }
   setIsPlaying(true);
 
-  char response[256];
-  snprintf(response, sizeof(response),
-           "RTSP/1.0 200 OK\r\n"
-           "CSeq: %d\r\n"
-           "%s\r\n"
-           "Range: npt=0.000-\r\n"
-           "Session: %lu\r\n"
-           "RTP-Info: url=rtsp://127.0.0.1:554/\r\n\r\n",
-           session.cseq,
-           dateHeader(),
-           session.sessionID);
+  const String ipStr = WiFi.localIP().toString();
+  char response[320];
+  const int n = snprintf(
+      response, sizeof(response),
+      "RTSP/1.0 200 OK\r\n"
+      "CSeq: %d\r\n"
+      "%s\r\n"
+      "Range: npt=0.000-\r\n"
+      "Session: %lu;timeout=60\r\n"
+      "RTP-Info: url=rtsp://%s:%d/\r\n\r\n",
+      session.cseq,
+      dateHeader(),
+      static_cast<unsigned long>(session.sessionID),
+      ipStr.c_str(),
+      this->rtspPort);
 
-  write(session.isHttp ? session.httpSock : session.sock, response, strlen(response));
+  if (n > 0 && static_cast<size_t>(n) < sizeof(response)) {
+    sendAllText(session.isHttp ? session.httpSock : session.sock,
+                response, static_cast<size_t>(n));
+  }
 }
 
-/**
- * @brief Handles the PAUSE RTSP request.
- * 
- * @param session The RTSP session.
- */
 void RTSPServer::handlePause(RTSP_Session& session) {
   session.isPlaying = false;
-  this->sessions[session.sessionID] = session;
+  if (xSemaphoreTake(this->sessionsMutex, portMAX_DELAY) == pdTRUE) {
+    this->sessions[session.sessionID] = session;
+    xSemaphoreGive(this->sessionsMutex);
+  }
   updateIsPlayingStatus();
-  char response[128];
-  int len = snprintf(response, sizeof(response),
-                     "RTSP/1.0 200 OK\r\nCSeq: %d\r\nSession: %lu\r\n\r\n",
-                     session.cseq, session.sessionID);
-  
-  write(session.isHttp ? session.httpSock : session.sock, response, len);
-  RTSP_LOGD(LOG_TAG, "Session %u is now paused.", session.sessionID);
+
+  char response[160];
+  const int len = snprintf(
+      response, sizeof(response),
+      "RTSP/1.0 200 OK\r\nCSeq: %d\r\nSession: %lu;timeout=60\r\n\r\n",
+      session.cseq, static_cast<unsigned long>(session.sessionID));
+  if (len > 0 && static_cast<size_t>(len) < sizeof(response)) {
+    sendAllText(session.isHttp ? session.httpSock : session.sock,
+                response, static_cast<size_t>(len));
+  }
+  RTSP_LOGD(LOG_TAG, "Session %lu is now paused.", static_cast<unsigned long>(session.sessionID));
 }
 
-/**
- * @brief Handles the TEARDOWN RTSP request.
- * 
- * @param session The RTSP session.
- */
 void RTSPServer::handleTeardown(RTSP_Session& session) {
   session.isPlaying = false;
-  this->sessions[session.sessionID] = session;
+  if (xSemaphoreTake(this->sessionsMutex, portMAX_DELAY) == pdTRUE) {
+    this->sessions[session.sessionID] = session;
+    xSemaphoreGive(this->sessionsMutex);
+  }
   updateIsPlayingStatus();
 
-  char response[128];
-  int len = snprintf(response, sizeof(response),
-                     "RTSP/1.0 200 OK\r\nCSeq: %d\r\nSession: %lu\r\n\r\n",
-                     session.cseq, session.sessionID);
-  
-  write(session.isHttp ? session.httpSock : session.sock, response, len);
-
-  RTSP_LOGD(LOG_TAG, "RTSP Session %u has been torn down.", session.sessionID);
+  char response[160];
+  const int len = snprintf(
+      response, sizeof(response),
+      "RTSP/1.0 200 OK\r\nCSeq: %d\r\nSession: %lu;timeout=60\r\n\r\n",
+      session.cseq, static_cast<unsigned long>(session.sessionID));
+  if (len > 0 && static_cast<size_t>(len) < sizeof(response)) {
+    sendAllText(session.isHttp ? session.httpSock : session.sock,
+                response, static_cast<size_t>(len));
+  }
+  RTSP_LOGD(LOG_TAG, "RTSP Session %lu has been torn down.", static_cast<unsigned long>(session.sessionID));
 }
 
-/**
- * @brief Handles incoming RTSP requests.
- * 
- * @param sock The socket file descriptor.
- * @param clientAddr The client address.
- * @return true if the request was handled successfully, false otherwise.
- */
+void RTSPServer::handleGetParameter(RTSP_Session& session) {
+  char response[192];
+  const int len = snprintf(
+      response, sizeof(response),
+      "RTSP/1.0 200 OK\r\nCSeq: %d\r\n%s\r\nSession: %lu;timeout=60\r\n\r\n",
+      session.cseq, dateHeader(), static_cast<unsigned long>(session.sessionID));
+  if (len > 0 && static_cast<size_t>(len) < sizeof(response)) {
+    sendAllText(session.isHttp ? session.httpSock : session.sock,
+                response, static_cast<size_t>(len));
+  }
+}
+
 bool RTSPServer::handleRTSPRequest(RTSP_Session& session) {
-  char *buffer = (char *)ps_malloc(RTSP_BUFFER_SIZE);
+  char* buffer = static_cast<char*>(malloc(RTSP_BUFFER_SIZE));
   if (!buffer) {
-    RTSP_LOGE(LOG_TAG, "Failed to allocate buffer with ps_malloc");
+    RTSP_LOGE(LOG_TAG, "Failed to allocate RTSP request buffer");
     return false;
   }
 
   int totalLen = 0;
   int len = 0;
+  bool peerClosed = false;
 
-  // Read data from socket until end of RTSP header or buffer limit is reached
-  while ((len = recv(session.sock, buffer + totalLen, RTSP_BUFFER_SIZE - totalLen - 1, 0)) > 0) {
-    totalLen += len;
-    if (strstr(buffer, "\r\n\r\n")) {
+  while (totalLen < RTSP_BUFFER_SIZE - 1) {
+    len = recv(session.sock, buffer + totalLen, RTSP_BUFFER_SIZE - totalLen - 1, 0);
+    if (len > 0) {
+      totalLen += len;
+      buffer[totalLen] = '\0';
+      if (strstr(buffer, "\r\n\r\n")) {
+        break;
+      }
+    } else if (len == 0) {
+      peerClosed = true;
+      break;
+    } else {
       break;
     }
-    if (totalLen >= RTSP_BUFFER_SIZE) { // Adjusted for null-terminator
-      RTSP_LOGE(LOG_TAG, "Request too large for buffer. Total length: %d", totalLen);
-      free(buffer); // Free allocated memory
-      return false;
+  }
+
+  if (peerClosed) {
+    free(buffer);
+    if (session.isPlaying) {
+      session.isPlaying = false;
+      updateIsPlayingStatus();
     }
+    return false;
   }
 
   if (totalLen <= 0) {
-    int err = errno;
+    const int err = errno;
     free(buffer);
     if (err == EWOULDBLOCK || err == EAGAIN) {
       return true;
-    } else if (err == ECONNRESET || err == ENOTCONN) {
+    }
+    if (err == ECONNRESET || err == ENOTCONN) {
       RTSP_LOGD(LOG_TAG, "Connection reset/closed - HandleTeardown");
-      // Handle teardown for current session
       this->handleTeardown(session);
-      // If this is an HTTP session, find and teardown both GET and POST sessions
       if (session.isHttp && session.sessionCookie[0] != '\0') {
-          // Find the paired session
-          RTSP_Session* pairedSession = findSessionByCookie(session.sessionCookie);
-          if (pairedSession && pairedSession != &session) {
-              RTSP_LOGD(LOG_TAG, "Found paired HTTP session, handling teardown");
-              this->handleTeardown(*pairedSession);
-          }
+        RTSP_Session* pairedSession = findSessionByCookie(session.sessionCookie);
+        if (pairedSession && pairedSession != &session) {
+          this->handleTeardown(*pairedSession);
+        }
       }
-      
-      return false;
-    } else {
-      RTSP_LOGE(LOG_TAG, "Error reading from socket, error: %d", err);
       return false;
     }
+    RTSP_LOGE(LOG_TAG, "Error reading from socket, error: %d", err);
+    return false;
   }
 
-  // Check to see if RTCP packet and ignore for now...
-  buffer[totalLen] = 0; // Null-terminate the buffer
+  session.lastActivityMs = millis();
+  buffer[totalLen] = '\0';
+
   if (buffer[0] == '$') {
-    free(buffer); // Free allocated memory
-    return true; 
-  }
-
-  uint8_t firstByte = buffer[0]; 
-  uint8_t version = (firstByte >> 6) & 0x03;
-  if (version == 2) { 
-    uint8_t payloadType = buffer[1] & 0x7F;
-    if (payloadType >= 200 && payloadType <= 204) {
-      free(buffer); // Free allocated memory
-      return true;
-    }
-    free(buffer); // Free allocated memory
+    free(buffer);
     return true;
   }
 
-  // Check if the request is base64 encoded FIRST
-  RTSP_LOGD(LOG_TAG, "Checking if base64 encoded");
-  
-  if (isBase64Encoded(buffer, totalLen)) {
-    RTSP_LOGD(LOG_TAG, "Buffer is base64 encoded, decoding...");
-    char* decodedBuffer = (char*)malloc(RTSP_BUFFER_SIZE);
+  const uint8_t firstByte = static_cast<uint8_t>(buffer[0]);
+  const uint8_t version   = (firstByte >> 6) & 0x03U;
+  if (version == 2U) {
+    free(buffer);
+    return true;
+  }
+
+  if (isBase64Encoded(buffer, static_cast<size_t>(totalLen))) {
+    char* decodedBuffer = static_cast<char*>(malloc(RTSP_BUFFER_SIZE));
     if (!decodedBuffer) {
-      RTSP_LOGE(LOG_TAG, "Failed to allocate memory for decoded buffer");
       free(buffer);
       return false;
     }
-
-    size_t decodedLen;
-    if (decodeBase64(buffer, totalLen, decodedBuffer, &decodedLen)) {
-      RTSP_LOGD(LOG_TAG, "Decoded buffer: %s", decodedBuffer);
+    size_t decodedLen = 0;
+    if (decodeBase64(buffer, static_cast<size_t>(totalLen), decodedBuffer, &decodedLen)) {
       free(buffer);
-      buffer = decodedBuffer;
-      totalLen = decodedLen;
+      buffer   = decodedBuffer;
+      totalLen = static_cast<int>(decodedLen);
     } else {
-      RTSP_LOGE(LOG_TAG, "Failed to decode base64 buffer");
       free(decodedBuffer);
       free(buffer);
       return false;
     }
   }
 
-  int cseq = captureCSeq(buffer);
+  const int cseq = captureCSeq(buffer);
   if (cseq == -1) {
-    RTSP_LOGE(LOG_TAG, "CSeq not found in request: %s", buffer);
-    write(session.sock, "RTSP/1.0 400 Bad Request\r\n\r\n", 29);
-    free(buffer); // Free allocated memory
-    return true;
+    // Allow HTTP GET/POST tunneling initiation without CSeq when TCP is allowed.
+    const bool isHttpTunnel =
+        (strncmp(buffer, "GET ", 4) == 0 || strncmp(buffer, "POST ", 5) == 0) &&
+        strstr(buffer, "x-rtsp-tunnelled") != NULL;
+    if (!isHttpTunnel) {
+      static constexpr char kBadReq[] = "RTSP/1.0 400 Bad Request\r\n\r\n";
+      sendAllText(session.sock, kBadReq, sizeof(kBadReq) - 1U);
+      free(buffer);
+      return true;
+    }
+  } else {
+    session.cseq = cseq;
   }
 
-  session.cseq = cseq;
-
-  // Extract session ID using the provided function
-  uint32_t sessionID = extractSessionID(buffer);
-  if (sessionID != 0 && sessions.find(sessionID) != sessions.end()) {
-    session.sessionID = sessionID;
+  const uint32_t sessionID = extractSessionID(buffer);
+  if (sessionID != 0) {
+    bool found = false;
+    if (xSemaphoreTake(this->sessionsMutex, portMAX_DELAY) == pdTRUE) {
+      found = (this->sessions.find(sessionID) != this->sessions.end());
+      xSemaphoreGive(this->sessionsMutex);
+    }
+    if (found) {
+      session.sessionID = sessionID;
+    }
   }
 
-  // Authentication check
   if (authEnabled) {
     char* authHeader = strstr(buffer, "Authorization: Basic ");
     if (!authHeader) {
       sendUnauthorizedResponse(session);
-      free(buffer); // Free allocated memory
+      free(buffer);
       return true;
-    } else {
-      authHeader += 21; // Move pointer to the base64 encoded credentials
-      char* authEnd = strstr(authHeader, "\r\n");
-      if (authEnd) {
-        *authEnd = 0; // Null-terminate the base64 string
-        if (strcmp(authHeader, base64Credentials) != 0) {
-          sendUnauthorizedResponse(session);
-          free(buffer); // Free allocated memory
-          return true;
-        } else {
-          // Remove the Authorization header from the buffer before continuing
-          memmove(authHeader - 21, authEnd + 2, strlen(authEnd + 2) + 1);
-        }
-      } else {
-        sendUnauthorizedResponse(session);
-        free(buffer); // Free allocated memory
-        return true;
-      }
     }
+    authHeader += 21;
+    char* authEnd = strstr(authHeader, "\r\n");
+    if (!authEnd) {
+      sendUnauthorizedResponse(session);
+      free(buffer);
+      return true;
+    }
+    *authEnd = '\0';
+    if (strcmp(authHeader, base64Credentials) != 0) {
+      sendUnauthorizedResponse(session);
+      free(buffer);
+      return true;
+    }
+    memmove(authHeader - 21, authEnd + 2, strlen(authEnd + 2) + 1);
   }
 
-  // Handle HTTP tunneling methods first
-  if (strncmp(buffer, "GET / HTTP/", 10) == 0 && strstr(buffer, "Accept: application/x-rtsp-tunnelled")) {
-    RTSP_LOGD(LOG_TAG, "Handle GET HTTP Request: %s", buffer);
-    
-    // Increase max clients by 1 to account for HTTP tunneling
-    uint8_t currentMaxClients = getMaxClients();
+  bool keep = true;
+  if (strncmp(buffer, "GET / HTTP/", 11) == 0 && strstr(buffer, "Accept: application/x-rtsp-tunnelled")) {
+    if (!(this->allowedTransportMask & ALLOW_TCP)) {
+      static constexpr char kForbidden[] = "HTTP/1.1 403 Forbidden\r\n\r\n";
+      sendAllText(session.sock, kForbidden, sizeof(kForbidden) - 1U);
+      free(buffer);
+      return false;
+    }
+    const uint8_t currentMaxClients = getMaxClients();
     setMaxClients(currentMaxClients + 1);
-    RTSP_LOGD(LOG_TAG, "Increased max clients to %d for HTTP tunneling", currentMaxClients + 1);
-    
     session.isHttp = true;
     char sessionCookie[MAX_COOKIE_LENGTH];
     extractSessionCookie(buffer, sessionCookie, sizeof(sessionCookie));
@@ -495,127 +556,119 @@ bool RTSPServer::handleRTSPRequest(RTSP_Session& session) {
     session.sessionCookie[MAX_COOKIE_LENGTH - 1] = '\0';
 
     char response[512];
-    snprintf(response, sizeof(response),
-             "HTTP/1.1 200 OK\r\n"  // Use HTTP/1.1 for better compatibility
-             "Server: ESP32\r\n"
-             "Connection: keep-alive\r\n"
-             "%s"
-             "Cache-Control: no-store\r\n"
-             "Pragma: no-cache\r\n"
-             "Content-Type: application/x-rtsp-tunnelled\r\n"
-             "\r\n",
-             dateHeader());
-    write(session.sock, response, strlen(response));  // Use direct socket for initial HTTP response
-  }
-  else if (strncmp(buffer, "POST / HTTP/", 11) == 0 && strstr(buffer, "Content-Type: application/x-rtsp-tunnelled")) {
-    RTSP_LOGD(LOG_TAG, "RTSP-over-HTTP Tunnel Established");
-    RTSP_LOGD(LOG_TAG, "Handle POST HTTP Request: %s", buffer);
-    
-    // Extract cookie from POST request
+    const int n = snprintf(
+        response, sizeof(response),
+        "HTTP/1.1 200 OK\r\n"
+        "Server: ESP32\r\n"
+        "Connection: keep-alive\r\n"
+        "%s\r\n"
+        "Cache-Control: no-store\r\n"
+        "Pragma: no-cache\r\n"
+        "Content-Type: application/x-rtsp-tunnelled\r\n\r\n",
+        dateHeader());
+    if (n > 0) {
+      sendAllText(session.sock, response, static_cast<size_t>(n));
+    }
+  } else if (strncmp(buffer, "POST / HTTP/", 12) == 0 && strstr(buffer, "Content-Type: application/x-rtsp-tunnelled")) {
+    if (!(this->allowedTransportMask & ALLOW_TCP)) {
+      static constexpr char kForbidden[] = "HTTP/1.1 403 Forbidden\r\n\r\n";
+      sendAllText(session.sock, kForbidden, sizeof(kForbidden) - 1U);
+      free(buffer);
+      return false;
+    }
     char sessionCookie[MAX_COOKIE_LENGTH];
     extractSessionCookie(buffer, sessionCookie, sizeof(sessionCookie));
-    
-    // Find corresponding GET session
     RTSP_Session* getSession = findSessionByCookie(sessionCookie);
     if (getSession) {
-        // Keep POST session but use GET session's socket for responses
-        session.httpSock = getSession->sock;
-        session.isHttp = true;
-        strncpy(session.sessionCookie, sessionCookie, MAX_COOKIE_LENGTH - 1);
-        session.sessionCookie[MAX_COOKIE_LENGTH - 1] = '\0';
-    } else {
-        RTSP_LOGE(LOG_TAG, "No matching GET session found for cookie: %s", sessionCookie);
+      session.httpSock = getSession->sock;
+      session.isHttp   = true;
+      strncpy(session.sessionCookie, sessionCookie, MAX_COOKIE_LENGTH - 1);
+      session.sessionCookie[MAX_COOKIE_LENGTH - 1] = '\0';
     }
   } else {
-    // Handle regular RTSP commands
-    handleRTSPCommand(buffer, session);
+    keep = handleRTSPCommand(buffer, session);
   }
 
   free(buffer);
-  return true;
+  return keep;
 }
 
 void RTSPServer::sendUnauthorizedResponse(RTSP_Session& session) {
   char response[256];
-  snprintf(response, sizeof(response),
-           "RTSP/1.0 401 Unauthorized\r\n"
-           "CSeq: %d\r\n"
-           "WWW-Authenticate: Basic realm=\"ESP32\"\r\n\r\n",
-           session.cseq);
-  
-  write(session.isHttp ? session.httpSock : session.sock, response, strlen(response));
-  RTSP_LOGW(LOG_TAG, "Sent 401 Unauthorized response to client.");
-}
-
-void RTSPServer::handleRTSPCommand(char* command, RTSP_Session& session) {
-  if (strncmp(command, "OPTIONS", 7) == 0) {
-    RTSP_LOGD(LOG_TAG, "Handle RTSP Options");
-    handleOptions(command, session);
-  } else if (strncmp(command, "DESCRIBE", 8) == 0) {
-    RTSP_LOGD(LOG_TAG, "Handle RTSP Describe");
-    handleDescribe(session);
-  } else if (strncmp(command, "SETUP", 5) == 0) {
-    RTSP_LOGD(LOG_TAG, "Handle RTSP Setup");
-    handleSetup(command, session);
-  } else if (strncmp(command, "PLAY", 4) == 0) {
-    RTSP_LOGD(LOG_TAG, "Handle RTSP Play");
-    handlePlay(session);
-  } else if (strncmp(command, "TEARDOWN", 8) == 0) {
-    RTSP_LOGD(LOG_TAG, "Handle RTSP Teardown");
-    handleTeardown(session);
-  } else if (strncmp(command, "PAUSE", 5) == 0) {
-    RTSP_LOGD(LOG_TAG, "Handle RTSP Pause");
-    handlePause(session);
-  } else {
-    RTSP_LOGW(LOG_TAG, "Unknown RTSP method: %s", command);
+  const int n = snprintf(
+      response, sizeof(response),
+      "RTSP/1.0 401 Unauthorized\r\n"
+      "CSeq: %d\r\n"
+      "WWW-Authenticate: Basic realm=\"ESP32\"\r\n\r\n",
+      session.cseq);
+  if (n > 0) {
+    sendAllText(session.isHttp ? session.httpSock : session.sock,
+                response, static_cast<size_t>(n));
   }
 }
 
+bool RTSPServer::handleRTSPCommand(char* command, RTSP_Session& session) {
+  if (strncmp(command, "OPTIONS", 7) == 0) {
+    handleOptions(command, session);
+  } else if (strncmp(command, "DESCRIBE", 8) == 0) {
+    handleDescribe(session);
+  } else if (strncmp(command, "SETUP", 5) == 0) {
+    handleSetup(command, session);
+  } else if (strncmp(command, "PLAY", 4) == 0) {
+    handlePlay(session);
+  } else if (strncmp(command, "PAUSE", 5) == 0) {
+    handlePause(session);
+  } else if (strncmp(command, "GET_PARAMETER", 13) == 0) {
+    handleGetParameter(session);
+  } else if (strncmp(command, "TEARDOWN", 8) == 0) {
+    handleTeardown(session);
+    return false;
+  } else {
+    char response[160];
+    const int n = snprintf(
+        response, sizeof(response),
+        "RTSP/1.0 501 Not Implemented\r\nCSeq: %d\r\n\r\n",
+        session.cseq);
+    if (n > 0) {
+      sendAllText(session.isHttp ? session.httpSock : session.sock,
+                  response, static_cast<size_t>(n));
+    }
+  }
+  return true;
+}
+
 bool RTSPServer::isBase64Encoded(const char* buffer, size_t length) {
-    // First check for spaces - if found, not base64
-    for (size_t i = 0; i < length; i++) {
-        if (isspace(buffer[i])) {
-            return false;
-        }
+  if (length == 0 || (length % 4U) != 0U) {
+    return false;
+  }
+  for (size_t i = 0; i < length; ++i) {
+    const unsigned char c = static_cast<unsigned char>(buffer[i]);
+    if (isspace(c)) {
+      return false;
     }
-
-    // Now check if it's valid base64
-    if (length % 4 != 0) {
-        return false;
+    if (!isalnum(c) && c != '+' && c != '/' && c != '=') {
+      return false;
     }
-
-    for (size_t i = 0; i < length; i++) {
-        if (!isalnum(buffer[i]) && 
-            buffer[i] != '+' && 
-            buffer[i] != '/' && 
-            buffer[i] != '=') {
-            return false;
-        }
-    }
-
-    return true;
+  }
+  return true;
 }
 
 void RTSPServer::extractSessionCookie(const char* buffer, char* sessionCookie, size_t maxLen) {
-    const char* cookieHeader = strstr(buffer, "x-sessioncookie:");
-    if (cookieHeader) {
-        cookieHeader += strlen("x-sessioncookie:");
-        while (*cookieHeader == ' ') cookieHeader++;
-        const char* end = strstr(cookieHeader, "\r\n");
-        size_t len = end ? (size_t)(end - cookieHeader) : strlen(cookieHeader);
-        len = len < maxLen ? len : maxLen - 1;
-        strncpy(sessionCookie, cookieHeader, len);
-        sessionCookie[len] = '\0';
-    } else {
-        sessionCookie[0] = '\0';
-    }
+  if (!rtsp_rfc2435::extractHeaderLine(buffer, "x-sessioncookie:", sessionCookie, maxLen)) {
+    sessionCookie[0] = '\0';
+  }
 }
 
 RTSP_Session* RTSPServer::findSessionByCookie(const char* cookie) {
+  RTSP_Session* found = nullptr;
+  if (xSemaphoreTake(this->sessionsMutex, portMAX_DELAY) == pdTRUE) {
     for (auto& pair : sessions) {
-        if (strcmp(pair.second.sessionCookie, cookie) == 0) {
-            return &pair.second;
-        }
+      if (strcmp(pair.second.sessionCookie, cookie) == 0) {
+        found = &pair.second;
+        break;
+      }
     }
-    return nullptr;
+    xSemaphoreGive(this->sessionsMutex);
+  }
+  return found;
 }
